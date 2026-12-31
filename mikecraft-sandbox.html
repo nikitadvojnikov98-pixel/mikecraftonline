@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MikeCraft Lite: песочница</title>
+<style>
+:root{color-scheme:light;--bg:#dfe5d8;--panel:#fbfcf8;--text:#20281c;--muted:#66705e;--grass:#4f8a32;--err:#b3261e}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#20261d;--panel:#171b15;--text:#e3eadc;--muted:#929d8a;--grass:#6fae47;--err:#ff8a80}}
+*{box-sizing:border-box;margin:0}
+body{height:100vh;display:flex;flex-direction:column;background:var(--bg);color:var(--text);font:14px system-ui,sans-serif}
+header{display:flex;gap:10px;align-items:center;padding:8px 12px;border-bottom:4px solid var(--grass)}
+h1{font-size:16px;margin-right:auto}
+button{font:inherit;padding:6px 14px;border:2px solid var(--grass);background:none;color:inherit;cursor:pointer}
+#run{background:var(--grass);color:#fff}
+main{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,45fr) minmax(0,55fr);gap:4px}
+section{display:flex;flex-direction:column;min-height:0;background:var(--panel)}
+#editor{flex:1;display:flex;min-height:0}
+#nums,#code{font:13px/1.5 Consolas,Menlo,monospace;padding:8px;white-space:pre}
+#nums{min-width:44px;text-align:right;color:var(--muted);overflow:hidden;user-select:none;padding-bottom:30px}
+#code{flex:1;border:0;background:none;color:inherit;resize:none;tab-size:2}
+#log{height:90px;overflow:auto;padding:6px 10px;border-top:2px solid var(--bg);font:12px/1.5 Consolas,monospace;white-space:pre-wrap}
+.error{color:var(--err)}
+iframe{flex:1;width:100%;border:0;background:#87ceeb}
+@media(max-width:800px){body{height:auto}main{grid-template-columns:1fr}section{height:75vh}}
+</style>
+</head>
+<body>
+<header>
+  <h1>MikeCraft Lite: песочница</h1>
+  <button id="reset">Сбросить код</button>
+  <button id="run" title="Ctrl+Enter">▶ Запустить</button>
+</header>
+<main>
+  <section>
+    <div id="editor"><pre id="nums"></pre><textarea id="code" wrap="off" spellcheck="false" aria-label="Код игры"></textarea></div>
+    <div id="log" aria-live="polite"></div>
+  </section>
+  <section id="game"><iframe title="Игра"></iframe></section>
+</main>
+
+<script type="text/plain" id="starter">
+// === MikeCraft Lite ===
+const SIZE = 24;        // ширина карты в блоках
+const SPEED = 5;        // скорость ходьбы
+const JUMP = 8;         // сила прыжка
+const GRAVITY = 24;
+
+document.body.style.cssText = 'margin:0;overflow:hidden;font:13px sans-serif';
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87ceeb);
+scene.fog = new THREE.Fog(0x87ceeb, 20, 60);
+const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.1, 200);
+camera.rotation.order = 'YXZ';
+scene.add(new THREE.HemisphereLight(0xffffff, 0x555555, 0.8));
+const sun = new THREE.DirectionalLight(0xffffff, 0.5);
+sun.position.set(1, 2, 0.5);
+scene.add(sun);
+
+// --- Блоки ---
+function material(rgb) {
+  const c = document.createElement('canvas');
+  c.width = c.height = 16;
+  const g = c.getContext('2d');
+  for (let x = 0; x < 16; x++) for (let y = 0; y < 16; y++) {
+    const edge = x === 0 || y === 0 || x === 15 || y === 15 ? 0.8 : 1;
+    const k = (0.85 + Math.random() * 0.3) * edge;
+    g.fillStyle = `rgb(${rgb.map(v => Math.min(255, v * k) | 0)})`;
+    g.fillRect(x, y, 1, 1);
+  }
+  const map = new THREE.CanvasTexture(c);
+  map.magFilter = THREE.NearestFilter;
+  return new THREE.MeshLambertMaterial({ map });
+}
+const TYPES = [
+  { name: 'Трава',  mat: material([95, 160, 55]) },
+  { name: 'Земля',  mat: material([135, 95, 60]) },
+  { name: 'Камень', mat: material([130, 130, 130]) },
+  { name: 'Дерево', mat: material([160, 120, 70]) },
+];
+const cube = new THREE.BoxGeometry(1, 1, 1);
+const world = new THREE.Group();
+scene.add(world);
+const blocks = new Map();
+const key = (x, y, z) => x + ',' + y + ',' + z;
+
+function addBlock(x, y, z, type) {
+  if (blocks.has(key(x, y, z))) return false;
+  const mesh = new THREE.Mesh(cube, TYPES[type].mat);
+  mesh.position.set(x + 0.5, y + 0.5, z + 0.5);
+  world.add(mesh);
+  blocks.set(key(x, y, z), mesh);
+  return true;
+}
+function removeBlock(mesh) {
+  const p = mesh.position;
+  blocks.delete(key(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)));
+  world.remove(mesh);
+}
+
+// Плоская карта: земля и трава сверху
+for (let x = -SIZE / 2; x < SIZE / 2; x++)
+  for (let z = -SIZE / 2; z < SIZE / 2; z++) {
+    addBlock(x, 0, z, 1);
+    addBlock(x, 1, z, 0);
+  }
+for (let y = 2; y < 5; y++) addBlock(0, y, -6, 3); // столбик-ориентир
+
+// --- Игрок ---
+const pos = new THREE.Vector3(0.5, 3, 0.5); // позиция ног
+let vy = 0, yaw = 0, pitch = 0, onGround = false, selected = 0;
+const keys = {};
+
+function collides() {
+  const r = 0.3, h = 1.8;
+  for (let x = Math.floor(pos.x - r); x <= Math.floor(pos.x + r); x++)
+    for (let y = Math.floor(pos.y); y <= Math.floor(pos.y + h); y++)
+      for (let z = Math.floor(pos.z - r); z <= Math.floor(pos.z + r); z++)
+        if (blocks.has(key(x, y, z))) return true;
+  return false;
+}
+function move(axis, d) {
+  pos[axis] += d;
+  if (!collides()) return;
+  if (axis === 'y' && d < 0) { pos.y = Math.floor(pos.y) + 1; onGround = true; }
+  else pos[axis] -= d;
+  if (axis === 'y') vy = 0;
+}
+
+// --- Интерфейс ---
+function div(css) {
+  const el = document.createElement('div');
+  el.style.cssText = 'position:fixed;pointer-events:none;color:#fff;text-shadow:1px 1px 2px #000;' + css;
+  document.body.appendChild(el);
+  return el;
+}
+div('left:50%;top:50%;transform:translate(-50%,-50%);font-size:24px').textContent = '+';
+const hud = div('left:10px;top:8px;white-space:pre-line');
+function updateHud() {
+  hud.textContent = 'Клик: играть, Esc: выйти\nWASD и пробел: ходить и прыгать\nЛКМ: ломать, ПКМ: ставить\nБлок (1–4): ' + TYPES[selected].name;
+}
+updateHud();
+
+// --- Управление ---
+const canvas = renderer.domElement;
+const locked = () => document.pointerLockElement === canvas;
+const ray = new THREE.Raycaster();
+ray.far = 6;
+const target = () => {
+  ray.setFromCamera({ x: 0, y: 0 }, camera);
+  return ray.intersectObjects(world.children)[0];
+};
+const outline = new THREE.LineSegments(
+  new THREE.EdgesGeometry(new THREE.BoxGeometry(1.01, 1.01, 1.01)),
+  new THREE.LineBasicMaterial({ color: 0x000000 }));
+scene.add(outline);
+
+addEventListener('mousedown', e => {
+  if (!locked()) {
+    const p = canvas.requestPointerLock();
+    if (p) p.catch(() => {});
+    return;
+  }
+  const hit = target();
+  if (!hit) return;
+  if (e.button === 0) removeBlock(hit.object);
+  if (e.button === 2) {
+    const p = hit.object.position.clone().add(hit.face.normal).floor();
+    if (addBlock(p.x, p.y, p.z, selected) && collides())
+      removeBlock(blocks.get(key(p.x, p.y, p.z))); // нельзя ставить в себя
+  }
+});
+addEventListener('contextmenu', e => e.preventDefault());
+addEventListener('mousemove', e => {
+  if (!locked()) return;
+  yaw -= e.movementX * 0.0025;
+  pitch = Math.max(-1.55, Math.min(1.55, pitch - e.movementY * 0.0025));
+});
+addEventListener('keydown', e => {
+  keys[e.code] = true; // e.code работает и в русской раскладке
+  const n = ['Digit1', 'Digit2', 'Digit3', 'Digit4'].indexOf(e.code);
+  if (n >= 0) { selected = n; updateHud(); }
+  if (e.code === 'Space') e.preventDefault();
+});
+addEventListener('keyup', e => keys[e.code] = false);
+document.addEventListener('pointerlockchange', () => {
+  if (!locked()) for (const k in keys) keys[k] = false;
+});
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// --- Игровой цикл ---
+const clock = new THREE.Clock();
+function loop() {
+  requestAnimationFrame(loop);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const f = !!keys.KeyW - !!keys.KeyS;
+  const s = !!keys.KeyD - !!keys.KeyA;
+  const step = SPEED * dt / (Math.hypot(f, s) || 1);
+  move('x', (-Math.sin(yaw) * f + Math.cos(yaw) * s) * step);
+  move('z', (-Math.cos(yaw) * f - Math.sin(yaw) * s) * step);
+  if (keys.Space && onGround) vy = JUMP;
+  onGround = false;
+  vy -= GRAVITY * dt;
+  move('y', vy * dt);
+  if (pos.y < -20) { pos.set(0.5, 8, 0.5); vy = 0; } // упал за карту
+
+  camera.position.set(pos.x, pos.y + 1.6, pos.z);
+  camera.rotation.set(pitch, yaw, 0);
+  camera.updateMatrixWorld();
+  const hit = target();
+  outline.visible = !!hit;
+  if (hit) outline.position.copy(hit.object.position);
+  renderer.render(scene, camera);
+}
+loop();
+</script>
+
+<script>
+const $ = id => document.getElementById(id);
+const code = $('code'), nums = $('nums'), log = $('log');
+const starter = $('starter').textContent.trim();
+const STORE = 'mikecraft-code';
+let frame = document.querySelector('iframe');
+
+function print(text, type) {
+  if (log.lastChild && log.lastChild.textContent === text) return;
+  const line = document.createElement('div');
+  line.textContent = text;
+  line.className = type || '';
+  log.appendChild(line);
+  if (log.children.length > 100) log.firstChild.remove();
+  log.scrollTop = log.scrollHeight;
+}
+function numbers() {
+  nums.textContent = code.value.split('\n').map((_, i) => i + 1).join('\n');
+  nums.scrollTop = code.scrollTop;
+}
+function save() {
+  try { localStorage.setItem(STORE, code.value); } catch (e) {}
+}
+
+function run() {
+  save();
+  log.textContent = '';
+  const json = JSON.stringify(code.value + '\n//# sourceURL=game.js').replace(/</g, '\\u003c');
+  const html = `<!DOCTYPE html><meta charset="UTF-8"><body style="margin:0">
+<script>
+const send = (type, text) => parent.postMessage({ type, text }, '*');
+onerror = (msg, src, line) => send('error', msg + (src === 'game.js' ? ' (строка ' + line + ')' : ''));
+onunhandledrejection = e => send('error', String(e.reason));
+for (const t of ['log', 'warn', 'error']) console[t] = (...a) => send(t, a.join(' '));
+<\/script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"><\/script>
+<script>
+if (!window.THREE) send('error', 'Не загрузился Three.js. Проверьте интернет и нажмите «Запустить».');
+else {
+  const s = document.createElement('script');
+  s.textContent = ${json};
+  document.body.appendChild(s);
+}
+<\/script>`;
+  const next = document.createElement('iframe');
+  next.title = 'Игра';
+  next.setAttribute('sandbox', 'allow-scripts allow-pointer-lock');
+  next.srcdoc = html;
+  next.onload = () => next.focus();
+  frame.replaceWith(next);
+  frame = next;
+}
+
+addEventListener('message', e => {
+  if (e.source === frame.contentWindow) print(e.data.text, e.data.type);
+});
+$('run').onclick = run;
+$('reset').onclick = () => {
+  if (!confirm('Заменить ваш код стартовым?')) return;
+  code.value = starter;
+  numbers();
+  run();
+};
+code.oninput = () => { numbers(); save(); };
+code.onscroll = () => nums.scrollTop = code.scrollTop;
+code.onkeydown = e => {
+  if (e.key === 'Tab' && !e.shiftKey) {
+    e.preventDefault();
+    document.execCommand('insertText', false, '  ');
+  }
+};
+addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); run(); }
+});
+
+let saved = null;
+try { saved = localStorage.getItem(STORE); } catch (e) {}
+code.value = saved || starter;
+numbers();
+// Свой код сам не запускается: так зависший цикл не заблокирует страницу при открытии
+if (code.value === starter) run();
+else print('Ваш код восстановлен. Нажмите «Запустить».');
+</script>
+</body>
+</html>
